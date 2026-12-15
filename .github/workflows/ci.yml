@@ -8,8 +8,11 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
 
     steps:
@@ -22,27 +25,88 @@ jobs:
           python-version: '3.13'
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: pip install -r requirements.txt
 
-      - name: Run tests
+      - name: Run unit tests
         run: pytest
+
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
       - name: Build Docker image
         run: docker build -t flaskapp .
 
+      - name: Save Docker image
+        run: docker save flaskapp -o flaskapp.tar
+
+      - name: Upload Docker artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flask-image
+          path: flaskapp.tar
+
+  publish:
+    needs: [test, build]
+    if: success() && github.event_name == 'push'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Docker artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flask-image
+
+      - name: Load Docker image
+        run: docker load -i flaskapp.tar
+
       - name: Login to Docker Hub
-        if: github.event_name == 'push'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Push Docker image
-        if: github.event_name == 'push'
+      - name: Push to Docker Hub
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
         run: |
           docker tag flaskapp "$DOCKER_USERNAME/flaskapp:latest"
           docker push "$DOCKER_USERNAME/flaskapp:latest"
+
+      - name: Login to private registry
+        if: vars.ENABLE_PRIVATE_REGISTRY == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.PRIVATE_REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Push to private registry
+        if: vars.ENABLE_PRIVATE_REGISTRY == 'true'
+        env:
+          REGISTRY: ${{ vars.PRIVATE_REGISTRY }}
+        run: |
+          docker tag flaskapp "$REGISTRY/flaskapp:latest"
+          docker push "$REGISTRY/flaskapp:latest"
+
+  notify:
+    needs: test
+    if: always() && needs.test.result == 'failure' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Send failure email
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.EMAIL_USERNAME }}
+          password: ${{ secrets.EMAIL_PASSWORD }}
+          subject: FlaskApp CI Test Failed
+          to: ${{ secrets.EMAIL_USERNAME }}
+          from: FlaskApp CI
+          body: The automated Flask application tests failed.
